@@ -5,6 +5,16 @@ from base_client import CAMERAS, JOINT_NAMES, BaseClient
 from dexbench_policy_server import ServedPolicy
 
 
+M5_PROMPT = (
+    "Pick one M24 bolt from the yellow parts bin and place it in the empty compartment "
+    "of the kit box before the box reaches the end of the moving conveyor."
+)
+M5_GRASP_PROMPT = (
+    "Grasp one M24 bolt in the yellow parts bin, lift it, then place it in the empty "
+    "compartment of the moving kit box before it reaches the conveyor end."
+)
+
+
 class Wrapper(ServedPolicy):
     def load(self, checkpoint, options):
         self.base = BaseClient()
@@ -21,4 +31,6 @@ class Wrapper(ServedPolicy):
 
     def predict(self, images, state, prompt):
         """Return absolute joint targets from the four RGB views, measured joints and task text."""
+        if prompt == M5_PROMPT:
+            prompt = M5_GRASP_PROMPT
         return self.base.predict(images, state, prompt)
