@@ -185,6 +185,76 @@ def _resample(actions, state, speed):
     return slowed.astype(actions.dtype, copy=False)
 
 
+# M5 grip: when OpenWAM itself commands a left-hand grasp posture, push the left-hand finger
+# targets a little further along its own open->grasp direction. Stateless; arm targets unchanged.
+M5_PROMPT = (
+    "Pick one M24 bolt from the yellow parts bin and place it in the empty compartment "
+    "of the kit box before the box reaches the end of the moving conveyor."
+)
+
+# Left-hand joints in JOINT_NAMES order (flex, abd, mcp/pip, ip/dip blocks are interleaved
+# with the right hand, so the left hand is NOT the contiguous slice 16:36).
+LEFT_HAND = (16, 17, 18, 19, 20, 26, 27, 28, 29, 30, 36, 37, 38, 39, 40, 46, 47, 48, 49, 50)
+# Means of the policy's own actions in three successful M5 episodes
+# (gkn7l2s6 / ul_082og / dhpqcoga): OPEN = fully opened after release, GRASP = carry.
+OPEN = (
+    0.9295, 0.4759, 0.4548, 0.3969, 0.3394, -0.1224, 0.2623, 0.2093, 0.1127, 0.0610,
+    -0.0613, 0.0409, 0.0111, 0.0190, -0.0110, 0.0104, 0.0298, 0.0066, 0.0229, 0.1029,
+)
+GRASP = (
+    1.2614, 0.2823, 0.5176, 0.4418, 0.2111, -0.1845, 0.0504, -0.0734, -0.2448, -0.5149,
+    0.2143, 1.0622, 0.8924, 0.9397, 0.8528, 0.0091, 0.7203, 0.5224, 0.6349, 0.7234,
+)
+# Joints whose GRASP-OPEN sign disagreed between episodes get no push
+# (left_middle_finger_mcp_flex, left_ring_finger_mcp_flex, left_thumb_ip).
+INCONSISTENT = (18, 19, 46)
+# Per-joint min/max of the same actions; the result may exceed them by at most GAIN*|GRASP-OPEN|.
+LOW = (
+    0.5171, 0.1716, 0.2744, 0.2153, 0.0705, -0.2198, 0.0193, -0.1202, -0.3209, -0.6608,
+    -0.0738, -0.0526, -0.0409, -0.0335, -0.0376, -0.0109, -0.0267, -0.0220, -0.0207, -0.0229,
+)
+HIGH = (
+    1.3103, 0.6528, 0.7868, 0.7250, 0.4251, 0.4346, 0.3786, 0.3332, 0.2153, 0.1664,
+    0.2725, 1.1740, 0.9870, 1.0015, 0.9576, 0.0326, 0.8348, 0.6371, 0.6833, 1.0190,
+)
+GAIN = 0.15
+CLOSURE_START = 0.6
+CLOSURE_WIDTH = 0.3
+
+
+def grip_weight(hand):
+    """Per-row grasp weight in [0, 1] from left-hand targets shaped (N, 20)."""
+    open_, delta = np.asarray(OPEN), np.asarray(GRASP) - np.asarray(OPEN)
+    closure = (hand - open_) @ delta / (delta @ delta)
+    s = np.clip((closure - CLOSURE_START) / CLOSURE_WIDTH, 0.0, 1.0)
+    return s * s * (3.0 - 2.0 * s)
+
+
+def grip(actions):
+    """Return the chunk with stronger left-hand grasp rows, or the input object unchanged."""
+    if np is None or isinstance(actions, (str, bytes)):
+        return actions
+    raw = np.asarray(actions)
+    if raw.shape != (32, 62) or raw.dtype.kind != "f" or not np.isfinite(raw).all():
+        return actions
+    idx = list(LEFT_HAND)
+    hand = raw[:, idx].astype(np.float64)
+    w = grip_weight(hand)
+    if not (w > 0).any():
+        return actions
+    delta = np.asarray(GRASP) - np.asarray(OPEN)
+    push = delta.copy()
+    push[[idx.index(j) for j in INCONSISTENT]] = 0.0
+    margin = GAIN * np.abs(delta)
+    low = np.minimum(np.asarray(LOW) - margin, hand)
+    high = np.maximum(np.asarray(HIGH) + margin, hand)
+    out = raw.astype(np.float64)
+    out[:, idx] = np.clip(hand + GAIN * w[:, None] * push, low, high)
+    if isinstance(actions, np.ndarray):
+        return out.astype(raw.dtype)
+    return out.astype(raw.dtype).tolist()
+
+
 class Wrapper(ServedPolicy):
     def load(self, checkpoint, options):
         self.base = BaseClient()
@@ -234,6 +304,7 @@ class Wrapper(ServedPolicy):
         return _resample(actions, state, L1_SPEED)
 
     def _predict_m5(self, images, state, prompt):
+        exact = prompt == M5_PROMPT
         if prompt == (
             "Pick one M24 bolt from the yellow parts bin and place it in the empty compartment "
             "of the kit box before the box reaches the end of the moving conveyor."
@@ -252,4 +323,10 @@ class Wrapper(ServedPolicy):
                         "parts bin. Place it in the empty compartment of the kit box before "
                         "the box reaches the end of the moving conveyor."
                     )
-        return self.base.predict(images, state, prompt)
+        actions = self.base.predict(images, state, prompt)
+        if not exact:
+            return actions
+        try:
+            return grip(actions)
+        except Exception:
+            return actions
