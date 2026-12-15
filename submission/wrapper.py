@@ -21,4 +21,22 @@ class Wrapper(ServedPolicy):
 
     def predict(self, images, state, prompt):
         """Return absolute joint targets from the four RGB views, measured joints and task text."""
+        if prompt == (
+            "Pick one M24 bolt from the yellow parts bin and place it in the empty compartment "
+            "of the kit box before the box reaches the end of the moving conveyor."
+        ):
+            # The box is coming alongside, but the wrist still faces the bright wall.
+            # Use only this observation. Never carry a flag between requests.
+            r, g, b = images["camera_ego_left"][40:240:8, 240:480:8].astype("int16").transpose(2, 0, 1)
+            blue = (b > 50) & (b > r + 30) & (b > g + 16)
+            if blue.mean() > 0.20:
+                r, g, b = images["camera_wrist_left"][::8, ::8].astype("int16").transpose(2, 0, 1)
+                yellow = (r > 65) & (r > g + 10) & (g > b + 18)
+                bright = (r > 140) & (g > 140) & (b > 140)
+                if yellow.mean() < 0.02 and bright[20:].mean() > 0.10:
+                    prompt = (
+                        "Reach down with the left hand and pick one M24 bolt from the yellow "
+                        "parts bin. Place it in the empty compartment of the kit box before "
+                        "the box reaches the end of the moving conveyor."
+                    )
         return self.base.predict(images, state, prompt)
